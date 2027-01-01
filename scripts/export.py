@@ -18,22 +18,40 @@
 import asfquart
 import asfquart.auth
 import asfquart.session
-import asfquart.utils
 import quart
 import typing
 import tarfile
 import io
 import time
+from contextlib import contextmanager
 
 """Data export end point for ASFMM"""
 
 
 APP = asfquart.APP
 
+@contextmanager
+def add_zip_entry(tar, name):
+    file = io.BytesIO()
+    wrapper = io.TextIOWrapper(file, encoding='UTF-8')
+    yield wrapper
+    wrapper.flush()
+    info = tarfile.TarInfo(name=name)
+    info.size = file.tell()
+    file.seek(0,0)
+    info.mtime = int(time.time())
+    tar.addfile(tarinfo=info, fileobj=file)
+
 
 @APP.route("/export")
 @asfquart.auth.require()
 async def process_export() -> typing.Any:
+    """Export data:
+    attendance.txt - list of attendees (including proxies)
+    proxies-counted.txt - (quorum minus in-person attendance)
+    auditlog.txt - the audit log
+    chat-{room}.txt - chat content (excluding [off])
+    """
     session = await asfquart.session.read()
     whoami = session.uid
     if whoami.startswith("guest_"):
@@ -43,41 +61,29 @@ async def process_export() -> typing.Any:
     tar = tarfile.open(mode="w:gz", fileobj=out)
 
     # Export attendance
-    attendance = "\n".join(APP.state.quorum.members).encode('utf-8')
-    file = io.BytesIO(attendance)
-    info = tarfile.TarInfo(name="attendance.txt")
-    info.size = len(attendance)
-    tar.addfile(tarinfo=info, fileobj=file)
+    with add_zip_entry(tar, "attendance.txt") as file:
+        for record in sorted(APP.state.quorum.members):
+            file.write(record)
+            file.write("\n")
 
     # Export proxy attendance (quorum minus in-person attendance)
-    proxy_attendance = "\n".join([x for x in APP.state.quorum.proxies]).encode('utf-8')
-    file = io.BytesIO(proxy_attendance)
-    info = tarfile.TarInfo(name="proxies-counted.txt")
-    info.size = len(proxy_attendance)
-    tar.addfile(tarinfo=info, fileobj=file)
+    with add_zip_entry(tar, "proxies-counted.txt") as file:
+        for record in sorted(APP.state.quorum.proxies):
+            file.write(record)
+            file.write("\n")
 
     # Export audit log
-    auditlog = ""
-    for row in APP.state.db.fetch("auditlog", limit=0):
-        auditlog += f"[{time.ctime(row['timestamp'])}] {row ['uid']} {row['action']}\n"
-    auditlog = auditlog.encode('utf-8')
-    file = io.BytesIO(auditlog)
-    info = tarfile.TarInfo(name="auditlog.txt")
-    info.size = len(auditlog)
-    tar.addfile(tarinfo=info, fileobj=file)
+    with add_zip_entry(tar, "auditlog.txt") as file:
+        for row in APP.state.db.fetch("auditlog", limit=0):
+            file.write(f"[{time.ctime(row['timestamp'])}] {row ['uid']} {row['action']}\n")
 
     # Export chat logs
     for room in APP.state.rooms:
-        logfile = ""
-        for message in room.messages:
-            for line in message["message"].split("\n"):
-                if not line.startswith("[off]"):  # Don't export the off-the-record stuff
-                    logfile += f"[{time.ctime(message['timestamp'])}] {message['realname']} ({message['sender']}): {line}\n"
-        logfile = logfile.encode('utf-8')
-        file = io.BytesIO(logfile)
-        info = tarfile.TarInfo(name=f"chat-{room.name}.txt")
-        info.size = len(logfile)
-        tar.addfile(tarinfo=info, fileobj=file)
+        with add_zip_entry(tar, f"chat-{room.name}.txt") as file:
+            for message in room.messages:
+                for line in message["message"].split("\n"):
+                    if not line.startswith("[off]"):  # Don't export the off-the-record stuff
+                        file.write(f"[{time.ctime(message['timestamp'])}] {message['realname']} ({message['sender']}): {line}\n")
 
     # Close up and send
     tar.close()
